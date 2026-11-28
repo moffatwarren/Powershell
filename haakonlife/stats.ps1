@@ -88,13 +88,14 @@ function finishGet($req) {
 # keys as the database has them: "Sam" and "sam" are different rows, as they are in a JS Map
 function newMap { [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal) }
 
-# BOARDS in js/game.js, one @{ key; title; unit; low; net; unlisted } each
+# BOARDS in js/game.js, one @{ key; title; unit; low; net; unlisted; early } each
 function readBoards {
   $src = [IO.File]::ReadAllText((Join-Path $REPO 'js\game.js'))
   $start = $src.IndexOf('const BOARDS = {')
   if ($start -lt 0) { throw 'no BOARDS in js/game.js' }
   $end = $src.IndexOf("`n  };", $start)
   $block = if ($end -lt 0) { $src.Substring($start) } else { $src.Substring($start, $end - $start) }
+  $early = earlyBoards $src
   foreach ($m in [regex]::Matches($block, "(\w+): \{ title: '((?:[^'\\]|\\.)*)'([^}]*)\}")) {
     $rest = $m.Groups[3].Value
     $unit = [regex]::Match($rest, "unit: ('(?:[^'\\]|\\.)*'|\w+)")
@@ -105,8 +106,36 @@ function readBoards {
       low      = $rest -match '\blow: true'
       net      = $rest -match '\bnet: true'
       unlisted = $rest -match '\bunlisted: true'
+      early    = $early.Contains($m.Groups[1].Value)
     }
   }
+}
+
+# A holiday's games stay out of the Hall of Fame (their boards, the points and the latest scores)
+# until the day that holiday first came round, so scores put in while trying them out don't count:
+# SEASON_FROM in js/game.js, with FAME_GROUPS saying which boards are whose. If either can't be
+# read, nothing is left out.
+function earlyBoards($src) {
+  $early = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  try {
+    $from = [regex]::Match($src, 'const SEASON_FROM = \{([^}]*)\}')
+    $at = $src.IndexOf('const FAME_GROUPS = [')
+    if (-not $from.Success -or $at -lt 0) { return , $early }
+    $start = $src.IndexOf('[', $at)
+    $end = $src.IndexOf("`n  ];", $start)
+    if ($end -lt 0) { return , $early }
+    # new Date(y, m, d) counts months from 0 and rolls past the end of the year, as AddMonths does
+    $notYet = @(foreach ($m in [regex]::Matches($from.Groups[1].Value, '(\w+): new Date\((\d+), (\d+), (\d+)\)')) {
+        $day = [DateTime]::new([int]$m.Groups[2].Value, 1, 1).AddMonths([int]$m.Groups[3].Value).AddDays([int]$m.Groups[4].Value - 1)
+        if ([DateTime]::Today -lt $day) { $m.Groups[1].Value }
+      })
+    foreach ($g in [regex]::Matches($src.Substring($start, $end - $start), "\[\s*'((?:[^'\\]|\\.)*)'\s*,\s*\[([^\]]*)\]\s*\]")) {
+      if ($notYet -ccontains $g.Groups[1].Value) {
+        foreach ($k in [regex]::Matches($g.Groups[2].Value, "'(\w+)'")) { [void]$early.Add($k.Groups[1].Value) }
+      }
+    }
+  } catch { $early.Clear() }
+  , $early
 }
 
 # how many cards there are to win: WINNABLE in js/game.js, which is what the board counts. That leaves
@@ -140,13 +169,24 @@ function byScore($rows) { @($rows | Sort-Object -Stable @{ e = { $_.score }; Des
 
 # A board's rows. Live Hold'em keeps what each name won and lost as two boards, and the
 # game shows the difference, so this does too.
+# (as the game reads a row, boardRows: one with no time still counts, as the oldest)
 function rowsFrom($d) {
   foreach ($e in entries $d) {
     $r = $e[1]
-    if ($r -is [Collections.IDictionary] -and (isNum $r['score']) -and (isNum $r['t'])) {
-      [pscustomobject]@{ id = $e[0]; name = plain $r['name']; score = $r['score']; t = $r['t'] }
+    if ($r -is [Collections.IDictionary] -and (isNum $r['score'])) {
+      [pscustomobject]@{ id = $e[0]; name = plain $r['name']; score = $r['score']; t = timeOf $r['t'] }
     }
   }
+}
+# a row's time as the game takes it (+r.t || 0): a number, or text that is one, and 0 for anything else
+function timeOf($v) {
+  if (isNum $v) { if ($v -is [double] -and [double]::IsNaN($v)) { 0 } else { $v } }
+  elseif ($v -is [bool]) { [int]$v }
+  elseif ($v -is [string]) {
+    $n = 0.0
+    if ([double]::TryParse($v.Trim(), [Globalization.NumberStyles]::Float, $inv, [ref]$n) -and -not [double]::IsNaN($n)) { $n } else { 0 }
+  }
+  else { 0 }
 }
 function startBoard($b) {
   if ($b.net) { startGet "scores/$($b.key)won"; startGet "scores/$($b.key)lost" } else { startGet "scores/$($b.key)" }
@@ -169,7 +209,7 @@ function finishBoard($b, $reqs) {
 
 try {
   $boards = @()
-  try { $boards = @(readBoards | Where-Object { -not $_.unlisted }) } # the Christmas Cup isn't in the Hall of Fame
+  try { $boards = @(readBoards | Where-Object { -not $_.unlisted -and -not $_.early }) } # the Christmas Cup isn't in the Hall of Fame
   catch { [Console]::Error.WriteLine("Couldn't read the boards from $REPO\js\game.js: $($_.Exception.InnerException.Message ?? $_.Exception.Message)") }
   $ptReq = startGet 'playtime/live'
   $boardReqs = @(foreach ($b in $boards) { , @(startBoard $b) })
@@ -217,21 +257,31 @@ try {
   $boardsRead = @($read | Where-Object { $null -ne $_.rows })
 
   if ($boards.Count) {
-    # ---------- crowns ----------
-    $crowns = newMap
+    # ---------- Office Champion ----------
+    # The Hall of Fame's standings, worked out as the game does (fameStandings in js/game.js): every
+    # board's top ten earn points, 10 for 1st down to 1 for 10th, and 1st is a crown. Points decide
+    # it, then crowns, then the name.
+    $champ = newMap
     $empty = 0
     foreach ($x in $boardsRead) {
       if (-not $x.rows.Count) { $empty++; continue }
-      $top = (byScore $x.rows)[0]
-      $c = $crowns[$top.id]
-      if (-not $c) { $c = [pscustomobject]@{ name = $top.name; titles = [Collections.Generic.List[string]]::new() }; $crowns[$top.id] = $c }
-      $c.titles.Add($x.b.title)
+      $top = @(byScore $x.rows | Select-Object -First 10)
+      for ($i = 0; $i -lt $top.Count; $i++) {
+        $s = $champ[$top[$i].id]
+        if (-not $s) { $s = [pscustomobject]@{ name = $top[$i].name; points = 0; crowns = 0 }; $champ[$top[$i].id] = $s }
+        $s.points += 10 - $i
+        if (-not $i) { $s.crowns++ }
+      }
     }
-    heading 'HALL OF FAME CROWNS' '#1 on each board'
-    foreach ($c in (@($crowns.Values) | Sort-Object -Stable @{ e = { $_.titles.Count }; Descending = $true })) {
-      Write-Output ('  ' + $c.name.PadRight(13) + "$($c.titles.Count)".PadLeft(3))
+    $standings = @(@($champ.Values) | Sort-Object -Stable @{ e = { $_.points }; Descending = $true }, @{ e = { $_.crowns }; Descending = $true }, @{ e = { $_.name } })
+    heading 'OFFICE CHAMPION' 'Hall of Fame points: 10 for 1st on a board, down to 1 for 10th'
+    for ($i = 0; $i -lt [Math]::Min(10, $standings.Count); $i++) {
+      $s = $standings[$i]
+      $crowns = if ($s.crowns) { "$($s.crowns)".PadLeft(5) + $(if ($s.crowns -eq 1) { ' crown' } else { ' crowns' }) } else { '' }
+      Write-Output ('  ' + "$($i + 1)".PadLeft(2) + ' ' + $s.name.PadRight(13) + "$($s.points)".PadLeft(4) + ' pts' + $crowns)
     }
-    if ($empty) { Write-Output ('  ' + (dim "$empty boards with no scores yet")) }
+    if ($standings.Count -gt 10) { Write-Output ('  ' + (dim "$($standings.Count - 10) more with points")) }
+    if ($empty) { Write-Output ('  ' + (dim "$empty $(if ($empty -eq 1) { 'board' } else { 'boards' }) with no scores yet")) }
 
     # ---------- most played ----------
     heading 'MOST-PLAYED GAMES' 'names with a score'

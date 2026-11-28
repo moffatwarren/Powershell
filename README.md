@@ -119,9 +119,9 @@ More themes: https://ohmyposh.dev/docs/themes
 
 ## haakonlife
 
-`haakonlife` prints Haakon Life's play time, who's been on, Hall of Fame crowns, the most-played games, the latest scores and the Morale Madness leaders, straight from the game's live database. It only reads. It's a PowerShell port of the `haakonlife` fish command in [Linux-Setup](https://github.com/moffatwarren/Linux-Setup), so it needs nothing but PowerShell 7.
+`haakonlife` prints Haakon Life's play time, who's been on, the Office Champion standings (Hall of Fame points and crowns, worked out as the game does), the most-played games, the latest scores and the Morale Madness leaders, straight from the game's live database. It only reads. It's a PowerShell port of the `haakonlife` fish command in [Linux-Setup](https://github.com/moffatwarren/Linux-Setup), so it needs nothing but PowerShell 7.
 
-The leaderboards need the game's repo checked out at `$HOME\GitHub\HaakonLife`: the script reads the list of boards from its `js\game.js` and the card count from `js\cardlist.js`, so a new game's board shows up without editing anything here. Keep it up to date with `git pull`, and set `$env:HAAKONLIFE_REPO` if it lives somewhere else. Without the repo it still prints the play time.
+The leaderboards need the game's repo checked out at `$HOME\GitHub\HaakonLife`: the script reads the list of boards from its `js\game.js` and the card count from `js\cardlist.js`, so a new game's board shows up without editing anything here, and a holiday's boards stay out until the day the game says that holiday starts. Keep it up to date with `git pull`, and set `$env:HAAKONLIFE_REPO` if it lives somewhere else. Without the repo it still prints the play time.
 
 To install it by hand:
 
